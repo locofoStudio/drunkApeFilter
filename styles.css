@@ -245,6 +245,13 @@ img {
   object-fit: cover;
 }
 
+.glasses {
+  width: 62.42px;
+  height: 61.588px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
 .notice {
   position: absolute;
   left: 50%;

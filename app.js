@@ -25,8 +25,50 @@ const VISION_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.1";
 const FACE_MODEL =
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 const APE_MODELS = {
-  al: "assets/Ape_2.glb?v=2",
-  dav: "assets/Ape_1.glb?v=4",
+  al: "assets/Ape_2.glb?v=2", // pineapple
+  dav: "assets/Ape_glasses.glb?v=4", // original smile morph, lower strength
+};
+
+// Per-ape mask fit. Glasses export is normalized taller, so shrink to match face.
+const APE_FIT = {
+  al: { scale: 1.15, push: 0.035, lift: 0 },
+  // Eyes mesh sits low on this export; lift pins the lenses onto the user's eyes.
+  // Original smile shape is fine — keep influence low so teeth stay under the lip.
+  dav: { scale: 1.55, push: 0.02, lift: 0.08, smileMax: 0.28 },
+};
+
+// MediaPipe blendshape names → possible morph target names on each ape GLB.
+const MORPH_ALIASES = {
+  jawOpen: ["jawOpen"],
+  jawForward: ["jawForward"],
+  jawLeft: ["jawLeft"],
+  jawRight: ["jawRight"],
+  mouthSmileLeft: ["mouthSmileLeft", "mouthSmile_L"],
+  mouthSmileRight: ["mouthSmileRight", "mouthSmile_R"],
+  mouthFrownLeft: ["mouthFrownLeft", "mouthFrown_L"],
+  mouthFrownRight: ["mouthFrownRight", "mouthFrown_R"],
+  mouthStretchLeft: ["mouthStretchLeft", "mouthStretch_L"],
+  mouthStretchRight: ["mouthStretchRight", "mouthStretch_R"],
+  mouthPucker: ["mouthPucker"],
+  mouthFunnel: ["mouthFunnel"],
+  mouthClose: ["mouthClose"],
+  mouthRollUpper: ["mouthRollUpper"],
+  mouthRollLower: ["mouthRollLower"],
+  mouthLeft: ["mouthLeft"],
+  mouthRight: ["mouthRight"],
+  eyeBlinkLeft: ["eyeBlinkLeft", "eyeBlink_L"],
+  eyeBlinkRight: ["eyeBlinkRight", "eyeBlink_R"],
+  eyeSquintLeft: ["eyeSquintLeft", "eyeSquint_L"],
+  eyeSquintRight: ["eyeSquintRight", "eyeSquint_R"],
+  eyeWideLeft: ["eyeWideLeft", "eyeWide_L"],
+  eyeWideRight: ["eyeWideRight", "eyeWide_R"],
+  browDownLeft: ["browDownLeft"],
+  browDownRight: ["browDownRight"],
+  browOuterUpLeft: ["browOuterUpLeft"],
+  browOuterUpRight: ["browOuterUpRight"],
+  browInnerUp: ["browInnerUp"],
+  cheekSquintLeft: ["cheekSquintLeft"],
+  cheekSquintRight: ["cheekSquintRight"],
 };
 
 let facing = "user";
@@ -380,6 +422,7 @@ async function showApe(name) {
     apeRig = gltf.scene;
     apeRig.visible = false;
     apeScene.add(apeRig);
+    prepareApeMaterials(apeRig);
     apeMorphs = collectMorphs(apeRig);
     shapeWeights = {};
     apeAnchor = apeAnchors(apeRig);
@@ -394,6 +437,59 @@ async function showApe(name) {
   }
 }
 
+function isSunglassesMesh(obj) {
+  const name = obj.name || "";
+  const matNames = (Array.isArray(obj.material) ? obj.material : [obj.material])
+    .map((m) => (m && m.name) || "")
+    .join(" ");
+  return /(?:^|_)glass(?:_|$)/i.test(name) || /(?:^|_)glass(?:_|$|\s)/i.test(matNames);
+}
+
+function prepareApeMaterials(root) {
+  root.traverse((obj) => {
+    if (!obj.isMesh) return;
+    obj.frustumCulled = false;
+    const hasMorphs = obj.morphTargetInfluences && obj.morphTargetDictionary;
+    if (hasMorphs) {
+      const targetNames =
+        (obj.geometry && obj.geometry.userData && obj.geometry.userData.targetNames) ||
+        (obj.userData && obj.userData.targetNames) ||
+        null;
+      if (targetNames && targetNames.length) {
+        const named = {};
+        targetNames.forEach((name, i) => {
+          named[name] = i;
+        });
+        obj.morphTargetDictionary = named;
+      }
+      const src = Array.isArray(obj.material) ? obj.material : [obj.material];
+      const cloned = src.map((mat) => {
+        if (!mat) return mat;
+        const next = mat.clone();
+        next.morphTargets = true;
+        next.morphNormals = Boolean(obj.geometry?.morphAttributes?.normal);
+        next.transparent = false;
+        next.opacity = 1;
+        next.depthWrite = true;
+        next.needsUpdate = true;
+        return next;
+      });
+      obj.material = cloned.length === 1 ? cloned[0] : cloned;
+    }
+    if (isSunglassesMesh(obj)) {
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const mat of mats) {
+        if (!mat) continue;
+        mat.transparent = true;
+        mat.opacity = Math.min(mat.opacity ?? 1, 0.75);
+        mat.depthWrite = false;
+        mat.side = THREE.DoubleSide;
+        mat.needsUpdate = true;
+      }
+    }
+  });
+}
+
 function collectMorphs(root) {
   const meshes = [];
   root.traverse((child) => {
@@ -402,6 +498,13 @@ function collectMorphs(root) {
     }
   });
   return meshes;
+}
+
+function resolveMorphIndex(dictionary, names) {
+  for (const name of names) {
+    if (dictionary[name] !== undefined) return dictionary[name];
+  }
+  return undefined;
 }
 
 const speechGain = {
@@ -426,17 +529,29 @@ function applyFaceShapes(categories) {
   if (categories) {
     for (const category of categories) scores[category.categoryName] = category.score;
   }
+  const fit = APE_FIT[apeChoice] || APE_FIT.al;
+  const smileMax = fit.smileMax === undefined ? 0.62 : fit.smileMax;
   for (const mesh of apeMorphs) {
     const influences = mesh.morphTargetInfluences;
-    for (const name in mesh.morphTargetDictionary) {
-      const gain = speechGain[name] || 1;
-      const limit = name.startsWith("mouthSmile") ? 0.62 : 1;
-      const target = Math.min((scores[name] || 0) * gain, limit);
-      const prev = shapeWeights[name] ?? target;
+    const dictionary = mesh.morphTargetDictionary;
+    for (const [scoreName, aliases] of Object.entries(MORPH_ALIASES)) {
+      const index = resolveMorphIndex(dictionary, aliases);
+      if (index === undefined) continue;
+      const morphName = aliases.find((name) => dictionary[name] !== undefined);
+      const isSmile = /mouthSmile/i.test(scoreName) || /mouthSmile/i.test(morphName);
+      if (isSmile && smileMax <= 0) {
+        shapeWeights[morphName] = 0;
+        influences[index] = 0;
+        continue;
+      }
+      const gain = speechGain[scoreName] || speechGain[morphName] || 1;
+      const limit = isSmile ? smileMax : 1;
+      const target = Math.min((scores[scoreName] || 0) * gain, limit);
+      const prev = shapeWeights[morphName] ?? target;
       const follow = gain > 1 ? 0.78 : 0.5;
       const next = prev + (target - prev) * follow;
-      shapeWeights[name] = next;
-      influences[mesh.morphTargetDictionary[name]] = next;
+      shapeWeights[morphName] = next;
+      influences[index] = next;
     }
   }
 }
@@ -465,24 +580,38 @@ function apeAnchors(root) {
   root.updateWorldMatrix(true, true);
   root.traverse((child) => {
     if (!child.isMesh) return;
-    if (child.name === "Eyes") eyes = child;
-    if (child.name === "Body") body = child;
+    const name = child.name || "";
+    if (/^eyes?/i.test(name) || /eyes?_exp/i.test(name)) eyes = child;
+    const count = child.geometry?.attributes?.position?.count || 0;
+    if (/^body$/i.test(name) || /base/i.test(name) || /model/i.test(name)) {
+      if (!body || count > (body.geometry?.attributes?.position?.count || 0)) body = child;
+    } else if (!body || count > (body.geometry?.attributes?.position?.count || 0)) {
+      if (!/(?:^|_)glass(?:_|$)|hat|holder/i.test(name)) body = child;
+    }
   });
-  const eyePoints = worldPoints(eyes);
+  if (!body) throw new Error("Ape body mesh missing");
+  const eyePoints = eyes ? worldPoints(eyes) : worldPoints(body).filter((p) => p.z > 0 && p.y > 0);
   const left = eyePoints.filter((point) => point.x >= 0);
   const right = eyePoints.filter((point) => point.x < 0);
-  const leftEye = centroidOf(left);
-  const rightEye = centroidOf(right);
+  const leftEye = centroidOf(left.length ? left : eyePoints);
+  const rightEye = centroidOf(right.length ? right : eyePoints);
   let crown = null;
   let chin = null;
   const point = new THREE.Vector3();
   const position = body.geometry.attributes.position;
+  const xPad = Math.max(0.12, (leftEye.distanceTo(rightEye) || 1) * 0.35);
   for (let i = 0; i < position.count; i += 1) {
     point.fromBufferAttribute(position, i);
     body.localToWorld(point);
-    if (Math.abs(point.x) > 0.12) continue;
+    if (Math.abs(point.x) > xPad) continue;
     if (!crown || point.y > crown.y) crown = point.clone();
     if (point.z > 0.02 && (!chin || point.y < chin.y)) chin = point.clone();
+  }
+  if (!crown || !chin) {
+    // Fallback from full body bounds when the glasses export is oddly oriented.
+    const box = new THREE.Box3().setFromObject(body);
+    crown = new THREE.Vector3((box.min.x + box.max.x) * 0.5, box.max.y, box.max.z);
+    chin = new THREE.Vector3((box.min.x + box.max.x) * 0.5, box.min.y, box.max.z);
   }
   const modelX = leftEye.clone().sub(rightEye).normalize();
   const modelY = crown.clone().sub(chin);
@@ -492,7 +621,7 @@ function apeAnchors(root) {
   modelY.crossVectors(modelZ, modelX).normalize();
   return {
     mid: leftEye.clone().add(rightEye).multiplyScalar(0.5),
-    span: leftEye.distanceTo(rightEye),
+    span: Math.max(1e-4, leftEye.distanceTo(rightEye)),
     x: modelX,
     y: modelY,
     z: modelZ,
@@ -614,11 +743,13 @@ function placeApe(landmarks, width, height) {
   const yaw = faceYaw(landmarks, width, height);
   quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw));
   const turn = Math.max(0.4, Math.abs(Math.cos(yaw)));
-  const scale = (eyeSpan * width) / apeAnchor.span / turn;
+  const fit = APE_FIT[apeChoice] || APE_FIT.al;
+  const scale = ((eyeSpan * width) / apeAnchor.span / turn) * fit.scale;
   const mid = left.clone().add(right).multiplyScalar(0.5);
   const placed = apeAnchor.mid.clone().multiplyScalar(scale).applyQuaternion(quaternion);
   const position = mid.sub(placed);
-  position.addScaledVector(userZ, scale * 0.035);
+  position.addScaledVector(userZ, scale * fit.push);
+  if (fit.lift) position.addScaledVector(userY, scale * fit.lift);
 
   const pose = smoothPose(position, quaternion, scale);
   apeRig.visible = true;
