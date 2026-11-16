@@ -678,15 +678,11 @@ function smoothPose(position, quaternion, scale) {
     poseFilter.ready = true;
     return { position: poseFilter.position, quaternion: poseFilter.quaternion, scale };
   }
-  const dt = Math.min(0.1, Math.max(0.008, (now - poseFilter.time) / 1000));
   poseFilter.time = now;
-  const moved = position.distanceTo(poseFilter.position);
-  poseFilter.position.lerp(position, poseAlpha(0.5, 0.012, moved / dt, dt));
-  const delta = poseFilter.quaternion.clone().invert().multiply(quaternion);
-  const angle = 2 * Math.acos(Math.min(1, Math.abs(delta.w)));
-  poseFilter.quaternion.slerp(quaternion, poseAlpha(0.7, 1.2, angle / dt, dt));
-  const scaleAlpha = poseAlpha(0.4, 0.0008, Math.abs(scale - poseFilter.scale) / dt, dt);
-  poseFilter.scale += (scale - poseFilter.scale) * scaleAlpha;
+  // Near-raw tracking — only a hair of smoothing so it feels stuck on like a mask.
+  poseFilter.position.lerp(position, 0.92);
+  poseFilter.quaternion.slerp(quaternion, 0.94);
+  poseFilter.scale += (scale - poseFilter.scale) * 0.9;
   return { position: poseFilter.position, quaternion: poseFilter.quaternion, scale: poseFilter.scale };
 }
 
@@ -741,6 +737,7 @@ function placeApe(landmarks, width, height) {
   target.multiply(source);
   const quaternion = new THREE.Quaternion().setFromRotationMatrix(target);
   const yaw = faceYaw(landmarks, width, height);
+  // Cheek yaw unlocks profile left/right; keep full strength so side views work.
   quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw));
   const turn = Math.max(0.4, Math.abs(Math.cos(yaw)));
   const fit = APE_FIT[apeChoice] || APE_FIT.al;
@@ -771,7 +768,7 @@ function smoothFace(next) {
     smoothed = next.map((point) => ({ x: point.x, y: point.y, z: point.z }));
     return smoothed;
   }
-  const follow = 0.62;
+  const follow = 0.96;
   const keep = 1 - follow;
   for (let i = 0; i < next.length; i += 1) {
     const point = smoothed[i];
